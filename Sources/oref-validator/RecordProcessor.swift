@@ -9,7 +9,10 @@ enum RecordProcessor {
         /// The zone the process is actually running under. Also what gets
         /// written to the envelope.
         let timezone: String
-        /// The function implied by the input directory, when there is one.
+        /// The function the parent read out of this record when it routed the
+        /// file. Checked again here, so a file that changed between routing
+        /// and processing cannot be written under the wrong type. Absent for
+        /// `run-one`, which routes nothing.
         let expectedFunction: OrefFunction?
         /// Relaxed only by `run-one --force-timezone`, whose entire purpose is
         /// to replay a record under a zone that is not its own.

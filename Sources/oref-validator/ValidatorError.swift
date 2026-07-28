@@ -21,6 +21,7 @@ enum ValidatorError: LocalizedError {
     case io(String)
     case unknownFunction(String)
     case unknownTimezone(String)
+    case unknownRecordTimezone(path: String, identifier: String)
     case timezoneNotApplied(expected: String, timeZoneCurrent: String, calendarCurrent: String)
     case timezoneMismatch(path: String, recordTimezone: String, expected: String)
     case functionMismatch(path: String, recordFunction: String, expected: String)
@@ -37,6 +38,11 @@ enum ValidatorError: LocalizedError {
             return "unknown function '\(name)'; expected one of: \(known)"
         case let .unknownTimezone(identifier):
             return "'\(identifier)' is not a timezone identifier this system recognizes"
+        case let .unknownRecordTimezone(path, identifier):
+            return """
+            \(path): record timezone '\(identifier)' is not a timezone identifier this system \
+            recognizes, so the record cannot be replayed under the zone it was recorded in.
+            """
         case let .timezoneNotApplied(expected, timeZoneCurrent, calendarCurrent):
             return """
             TZ did not take effect: expected \(expected), but TimeZone.current is \
@@ -51,7 +57,10 @@ enum ValidatorError: LocalizedError {
             be silently wrong.
             """
         case let .functionMismatch(path, recordFunction, expected):
-            return "\(path): record function '\(recordFunction)' disagrees with its directory ('\(expected)')"
+            return """
+            \(path): record function '\(recordFunction)' disagrees with the function it was \
+            routed as ('\(expected)'), so the file changed under the run
+            """
         case let .workerFailed(timezone, fileList, status):
             return "worker for \(timezone) exited with status \(status) (file list: \(fileList))"
         }

@@ -18,13 +18,10 @@ final class Tally {
         return ok + error + decodeError
     }
 
-    func record(path: String, status: String) {
-        let components = path.split(separator: "/").map(String.init)
-        let function = components.first
-            .flatMap { OrefFunction(inputDirectoryName: $0) }?
-            .rawValue
-        let timezone = components.count >= 3 ? "\(components[1])/\(components[2])" : nil
-
+    /// `function` and `timezone` are reported by the worker rather than read
+    /// off the path: they are properties of the record, and the input tree is
+    /// free to be laid out however it likes.
+    func record(function: String?, timezone: String, status: String) {
         lock.lock()
         defer { lock.unlock() }
 
@@ -42,11 +39,9 @@ final class Tally {
             Tally.increment(&counts, status: status)
             byFunction[function] = counts
         }
-        if let timezone {
-            var counts = byTimezone[timezone] ?? Manifest.StatusCounts()
-            Tally.increment(&counts, status: status)
-            byTimezone[timezone] = counts
-        }
+        var zoneCounts = byTimezone[timezone] ?? Manifest.StatusCounts()
+        Tally.increment(&zoneCounts, status: status)
+        byTimezone[timezone] = zoneCounts
     }
 
     func counts(total: Int) -> Manifest.Counts {
@@ -107,6 +102,16 @@ final class Reporter {
             writeLine("  ok: \(path)\n")
         }
 
+        tick("\(processed) processed")
+    }
+
+    /// A rate-limited status line, rewritten in place on a terminal.
+    ///
+    /// Callable from several threads: the routing pass reports through it too,
+    /// and that one runs before any worker exists.
+    func tick(_ message: @autoclosure () -> String) {
+        guard !quiet else { return }
+
         // Off the terminal, tick far less often: these lines are permanent
         // there, and one per second over a 10-minute run is just noise.
         let interval: TimeInterval = isInteractive ? 1 : 30
@@ -119,9 +124,8 @@ final class Reporter {
         }
         lock.unlock()
 
-        if due {
-            write(isInteractive ? "  \(processed) processed\r" : "  \(processed) processed\n")
-        }
+        guard due else { return }
+        write(isInteractive ? "  \(message())\r" : "  \(message())\n")
     }
 
     /// Clears any in-place progress tick before writing a durable line.
@@ -154,6 +158,8 @@ final class Reporter {
 /// worker producing 80k progress lines would otherwise block on a full pipe
 /// buffer while the parent waited for it to finish.
 final class OutputCollector {
+    /// Constant for the whole worker, so it stays out of the NDJSON.
+    private let timezone: String
     private let tally: Tally
     private let reporter: Reporter
     private let finished = DispatchSemaphore(value: 0)
@@ -161,10 +167,12 @@ final class OutputCollector {
 
     private struct Progress: Decodable {
         let path: String
+        let function: String?
         let status: String
     }
 
-    init(tally: Tally, reporter: Reporter) {
+    init(timezone: String, tally: Tally, reporter: Reporter) {
+        self.timezone = timezone
         self.tally = tally
         self.reporter = reporter
     }
@@ -204,7 +212,7 @@ final class OutputCollector {
 
     private func handle(line: Data) {
         guard !line.isEmpty, let progress = try? JSONDecoder().decode(Progress.self, from: line) else { return }
-        tally.record(path: progress.path, status: progress.status)
+        tally.record(function: progress.function, timezone: timezone, status: progress.status)
         reporter.recorded(path: progress.path, status: progress.status, processed: tally.processed)
     }
 }

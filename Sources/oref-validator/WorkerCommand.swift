@@ -8,10 +8,22 @@ import Foundation
 /// running several of them.
 enum WorkerCommand {
     /// One line of NDJSON per record, read by the parent.
+    ///
+    /// `function` is in here because the parent can no longer read it off the
+    /// path: it is a property of the record, and the worker is the one holding
+    /// the record.
     struct Progress: Encodable {
         let path: String
+        let function: String?
         let status: String
         let ms: Double
+    }
+
+    /// One line of a file list: the path to process and the function the
+    /// parent routed it as.
+    private struct Entry {
+        let function: OrefFunction
+        let relativePath: String
     }
 
     static func run(options: WorkerOptions) throws -> Int32 {
@@ -36,7 +48,7 @@ enum WorkerCommand {
         } catch {
             throw ValidatorError.io("could not read file list \(fileList.path): \(error.localizedDescription)")
         }
-        let relativePaths = listContents.split(separator: "\n").map(String.init)
+        let entries = try listContents.split(separator: "\n").map(parse(line:))
 
         let decoder = Coding.makeDecoder()
         let encoder = Coding.makeEncoder()
@@ -44,8 +56,9 @@ enum WorkerCommand {
         let standardOutput = FileHandle.standardOutput
         var sawFailure = false
 
-        for relativePath in relativePaths {
+        for entry in entries {
             let clock = MonotonicClock()
+            let relativePath = entry.relativePath
             let inputURL = inputRoot.appendingPathComponent(relativePath)
             let outputURL = outputRoot.appendingPathComponent(relativePath)
 
@@ -61,7 +74,7 @@ enum WorkerCommand {
                 relativePath: relativePath,
                 options: RecordProcessor.Options(
                     timezone: timezone,
-                    expectedFunction: functionFromPath(relativePath),
+                    expectedFunction: entry.function,
                     enforceTimezoneMatch: true,
                     stripNondeterministic: options.stripNondeterministic
                 ),
@@ -82,6 +95,7 @@ enum WorkerCommand {
 
             let progress = Progress(
                 path: relativePath,
+                function: envelope.function?.rawValue,
                 status: envelope.status.rawValue,
                 ms: clock.elapsed() * 1000
             )
@@ -97,10 +111,18 @@ enum WorkerCommand {
         return sawFailure ? ExitCode.fileFailures : ExitCode.success
     }
 
-    /// The function implied by the input directory, used to catch a record
-    /// that has been filed under the wrong type.
-    private static func functionFromPath(_ relativePath: String) -> OrefFunction? {
-        guard let first = relativePath.split(separator: "/").first else { return nil }
-        return OrefFunction(inputDirectoryName: String(first))
+    /// Parses `<function>\t<relative path>`.
+    ///
+    /// A malformed line means the parent and the worker disagree about the
+    /// format, which is a bug rather than a bad record, so it aborts.
+    private static func parse(line: Substring) throws -> Entry {
+        guard let tab = line.firstIndex(of: "\t") else {
+            throw ValidatorError.usage("malformed file list line: '\(line)'")
+        }
+        let name = String(line[line.startIndex ..< tab])
+        guard let function = OrefFunction(rawValue: name) else {
+            throw ValidatorError.usage("file list names an unknown function '\(name)'")
+        }
+        return Entry(function: function, relativePath: String(line[line.index(after: tab)...]))
     }
 }

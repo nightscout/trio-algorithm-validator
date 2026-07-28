@@ -35,7 +35,10 @@ Run five records of each kind, just to see it work:
 
 `--limit` is *per (function, timezone)*, so that gives you about 228
 files spread across every input type and every timezone in the corpus —
-a good smoke test that finishes in a few seconds.
+a good smoke test. It still reads the whole corpus to work out which
+records those are (see [Routing](#routing-where-a-record-belongs)), so
+budget about 15 seconds rather than the few seconds the 228 records
+themselves take.
 
 Run one input type:
 
@@ -49,9 +52,11 @@ Run the whole corpus:
 .build/release/oref-validator run --output /tmp/out --jobs 10
 ```
 
-That's 239,064 records and takes roughly 12 minutes on Apple silicon,
+That's 239,064 records and takes roughly 12 minutes on Apple silicon
+(about 14 seconds of that spent reading the corpus to route it),
 producing about 1.5 GB of output. Add `--resume` to pick up where an
-interrupted run left off.
+interrupted run left off; resuming skips already-written records without
+re-reading their inputs.
 
 ### Looking at a single record
 
@@ -171,9 +176,10 @@ a record replayed either way produces identical bytes.
 ```
 run (parent)                          no algorithm code runs here
  │
- ├─ walk --input, group files by (input type, timezone)
+ ├─ walk --input for every *.json, at any depth
+ ├─ read each one, take its function and timezone from the record
  ├─ apply --function / --timezone / --limit / --resume filters
- ├─ create every output directory up front
+ ├─ group by timezone; create every output directory up front
  │
  ├─ for each timezone, one at a time:
  │    │
@@ -198,6 +204,43 @@ Timezones run **serially**; the workers within a zone run in
 setting, but it costs little: even though `America/Los_Angeles` holds
 about half the corpus, every zone is itself fully parallelized.
 
+### Routing: where a record belongs
+
+A record can only be replayed correctly under the timezone it was
+recorded in, and can only be dispatched if you know which of the five
+oref entry points it is for. Both facts are *in the record*, so that is
+where they are read from — `timezone` and `function`, decoded out of
+every file before anything is spawned.
+
+Nothing reads the directory layout. The corpus happens to be bucketed as
+`<function>Input/<Region>/<City>/`, but a flat directory, or a tree
+organized some other way entirely, routes exactly the same. Relative
+paths are carried through untouched, so the output tree still mirrors
+whatever shape the input tree has and a comparer can still join two runs
+on relative path.
+
+The price is that the parent reads and parses all 17 GB before the first
+worker starts. That pass is parallel (up to `--jobs` lanes, striding
+through the file list so each lane gets the same mix of sizes) and takes
+about 14 seconds on Apple silicon — a couple of percent of a full run.
+Two things keep it honest:
+
+- Only `timezone` and `function` are decoded, so no payload is ever
+  materialized.
+- With `--resume`, a file whose output already exists is skipped
+  *before* it is read, so resuming does not pay the routing cost for
+  work already done.
+
+A `.json` file that does not yield both fields — a stray `manifest.json`,
+a scratch file, a record naming a function this tool doesn't know — is
+skipped, counted, and reported. That's the same "anything not matching
+is skipped" the old directory walk did, just decided by content rather
+than by path. Files that aren't `.json` are ignored outright.
+
+Symlinked directories are followed, since a corpus this size is often
+assembled out of them, but each resolved target is visited once so a link
+pointing back up the tree terminates instead of recursing forever.
+
 ### How work gets divided
 
 Per timezone, the parent spawns
@@ -220,17 +263,27 @@ single-threaded on this corpus:
 the same mix of types, so they finish together instead of one
 straggling.
 
-Each worker gets an explicit list of paths rather than a shard index and
+Each worker gets an explicit list of files rather than a shard index and
 a stride. Sharding logic that has to agree on both sides of a process
 boundary is a good way to silently skip files.
+
+Each line of that list is `<function>\t<relative path>` — the function
+the parent read out of the record when it routed the file. Sending it
+along is what lets the worker check that the file still says the same
+thing (see [Safety rails](#safety-rails)).
 
 ### Progress reporting
 
 Workers emit one line of NDJSON per record on stdout
-(`{"path":…,"status":…,"ms":…}`). The parent reads those pipes
-*continuously* while workers run, rather than after they exit — a worker
-producing 80,000 progress lines would otherwise fill its pipe buffer and
-block forever waiting for a parent that's waiting for it.
+(`{"path":…,"function":…,"status":…,"ms":…}`). `function` is in there
+because the parent has no way to infer it from the path, and it's what
+the manifest's per-function counts are built from; the timezone isn't,
+since it's constant for a whole worker.
+
+The parent reads those pipes *continuously* while workers run, rather
+than after they exit — a worker producing 80,000 progress lines would
+otherwise fill its pipe buffer and block forever waiting for a parent
+that's waiting for it.
 
 Counters live in one lock-guarded tally shared across all of a zone's
 reader queues. Progress goes to stderr, so stdout stays clean.
@@ -243,13 +296,22 @@ whole run, rather than per-file failures:
 
 - A worker whose `TZ` didn't take effect. Checked on startup, before any
   record is touched.
-- A record whose `timezone` disagrees with the directory it's filed
-  under.
-- A record whose `function` disagrees with its input type.
+- A record whose `timezone` names a zone this system doesn't recognize,
+  since it can't be replayed under the zone it was recorded in. Caught
+  during routing, so it fails before any work is done, and the message
+  names the file. `--function` and `--timezone` apply first, so a
+  narrowed run isn't held up by a record it was never going to replay.
+- A record whose `timezone` or `function` disagrees, at process time,
+  with what routing read out of it moments earlier. That means the file
+  changed under the run, and every routing decision made from it — which
+  zone's worker got it, which generator it will be handed to — is now
+  suspect.
 
 Everything else — a record that won't decode, a generator that throws —
 is recorded in that record's envelope and the run continues. See
-[Output](#output) for how those surface.
+[Output](#output) for how those surface. A `.json` file that can't be
+routed at all is skipped rather than fatal; it's counted and reported at
+the start of the run.
 
 ### Source map
 
@@ -260,7 +322,7 @@ is recorded in that record's envelope and the run continues. See
 | `RunCommand.swift` | the supervisor: grouping, spawning, manifest |
 | `WorkerCommand.swift` | the per-file loop that runs the algorithm |
 | `RunOneCommand.swift` | single record, plus the `TZ` re-exec |
-| `Corpus.swift` | input tree walk, output directory creation |
+| `Corpus.swift` | input tree walk, record routing, output directory creation |
 | `RecordProcessor.swift` | decode → dispatch → envelope; the `TZ` guard |
 | `AlgorithmDispatch.swift` | the five oref entry points and their quirks |
 | `InputRecord.swift` | record envelope and the five input payloads |
@@ -278,30 +340,39 @@ recursing if the zone still won't apply.
 
 ## Input corpus
 
+Every `*.json` file under `--input`, at any depth. Each one is one
+serialized `AlgorithmComparison` record from the archived
+`oref-swift-port` branch: comparison metadata this tool ignores, the
+input payload for one algorithm call, and the two fields that place it —
+
+```json
+{ "timezone": "America/Chicago", "function": "autosens", … }
+```
+
+Dates are epoch seconds, not ISO 8601.
+
+Layout is not part of the contract. This corpus is bucketed as
+
 ```
 fixed_bug_inputs/<functionName>Input/<Region>/<City>/<uuid>.<n>.json
 ```
 
-Anything not matching that shape is skipped. Types and zones are
-discovered by walking `--input`, never hardcoded, so a corpus that gains
-a `makeProfileInput/` directory works without a code change.
+but nothing reads that; see [Routing](#routing-where-a-record-belongs).
+Types and zones are whatever the records say they are, never hardcoded,
+so a corpus that starts carrying `makeProfile` records works without a
+code change — in a `makeProfileInput/` directory or anywhere else.
 
 The current corpus is 239,064 files / 17 GB across 13 timezones:
 
-| input type            | files   | zones |
-|-----------------------|--------:|---:|
-| `mealInput`           | 133,825 | 12 |
-| `iobInput`            | 82,268  | 13 |
-| `determineBasalInput` | 20,767  | 11 |
-| `autosensInput`       | 2,204   | 11 |
+| function         | files   | zones |
+|------------------|--------:|---:|
+| `meal`           | 133,825 | 12 |
+| `iob`            | 82,268  | 13 |
+| `determineBasal` | 20,767  | 11 |
+| `autosens`       | 2,204   | 11 |
 
-There is no `makeProfileInput` directory. That's expected, not a corpus
-bug; the code path exists and works but is unexercised by this corpus.
-
-Each file is one serialized `AlgorithmComparison` record from the
-archived `oref-swift-port` branch. It carries comparison metadata this
-tool ignores, plus the input payload for one algorithm call. Dates are
-epoch seconds, not ISO 8601.
+There are no `makeProfile` records. That's expected, not a corpus bug;
+the code path exists and works but is unexercised by this corpus.
 
 ## Output
 
@@ -336,10 +407,14 @@ key between two runs.
   the fastest way to spot corpus/schema drift.
 
 A per-file failure never stops the run (unless you pass `--fail-fast`).
-Two things *do* abort it, because continuing would mean writing silently
-wrong numbers: a record whose `timezone` disagrees with the directory
-it's filed under, and a record whose `function` disagrees with its input
-type.
+What *does* abort it is a record whose `timezone` or `function` no longer
+matches what routing read out of it, because continuing would mean
+writing silently wrong numbers. See [Safety rails](#safety-rails).
+
+Note that `decodeError` is reachable for a file that routed cleanly:
+routing only needs `timezone` and `function`, so a record with those two
+fields and a payload that has since drifted routes fine and then fails to
+decode here, which is exactly where you want to find out.
 
 Output is encoded with sorted keys and no pretty-printing, so files are
 byte-comparable across runs.

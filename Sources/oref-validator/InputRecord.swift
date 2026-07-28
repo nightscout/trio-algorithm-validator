@@ -13,11 +13,10 @@ enum OrefFunction: String, Codable, CaseIterable {
     case makeProfile
     case determineBasal
 
-    /// The corpus buckets inputs into `<function>Input/` directories.
-    var inputDirectoryName: String {
-        rawValue + "Input"
-    }
-
+    /// The corpus this was built against buckets inputs into
+    /// `<function>Input/` directories. Nothing depends on that layout -- the
+    /// walk routes on record contents -- but `--function mealInput` is still
+    /// accepted so a pasted directory name works.
     init?(inputDirectoryName: String) {
         let suffix = "Input"
         guard inputDirectoryName.hasSuffix(suffix) else { return nil }

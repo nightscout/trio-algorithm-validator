@@ -20,34 +20,39 @@ enum RunCommand {
         let outputRoot = try options.resolvedOutputRoot()
         let reporter = Reporter(quiet: options.quiet, verbose: options.verbose)
 
-        let discovered = try Corpus.discover(
+        // Routing reads every input file, so unlike the old directory walk
+        // this is a phase worth watching.
+        let discovery = try Corpus.discover(
             root: options.inputRoot,
             functions: options.functions,
             timezones: options.timezones,
-            limit: options.limit
-        )
-        reporter.log("discovered \(discovered.count) input files")
-
-        let pending: [CorpusFile]
-        var skipped = 0
-        if options.resume {
-            let fileManager = FileManager.default
-            pending = discovered.filter { file in
-                let exists = fileManager.fileExists(
-                    atPath: outputRoot.appendingPathComponent(file.relativePath).path
-                )
-                if exists { skipped += 1 }
-                return !exists
+            limit: options.limit,
+            resumingInto: options.resume ? outputRoot : nil,
+            jobs: options.jobs,
+            progress: { routed, total in
+                reporter.tick("routing \(routed) of \(total)")
             }
-            reporter.log("resume: skipping \(skipped) already-written outputs")
-        } else {
-            pending = discovered
+        )
+        let pending = discovery.files
+
+        reporter.log(String(
+            format: "found %d json files, routed %d in %.1fs",
+            discovery.found, pending.count, discovery.seconds
+        ))
+        if discovery.resumed > 0 {
+            reporter.log("resume: skipping \(discovery.resumed) already-written outputs")
+        }
+        if !discovery.unroutable.isEmpty {
+            reporter.log("""
+            skipped \(discovery.unroutable.count) json files with no usable timezone/function \
+            (first: \(discovery.unroutable.prefix(3).joined(separator: ", ")))
+            """)
         }
 
         try Corpus.createOutputDirectories(for: pending, outputRoot: outputRoot)
 
         let tally = Tally()
-        tally.skipped = skipped
+        tally.skipped = discovery.resumed
 
         let temporaryDirectory = try makeTemporaryDirectory()
         defer { try? FileManager.default.removeItem(at: temporaryDirectory) }
@@ -132,9 +137,14 @@ enum RunCommand {
         // Round-robin, so every worker gets the same mix of input types --
         // cost per record varies about threefold, from determineBasal at the
         // fast end to autosens, which runs its generator twice.
+        //
+        // Each line is `<function>\t<relative path>`. The function is the one
+        // the parent read out of the record when it routed the file; sending
+        // it along is what lets the worker check that the file still says the
+        // same thing. Function names never contain a tab.
         var shards = [[String]](repeating: [], count: workerCount)
         for (offset, file) in files.enumerated() {
-            shards[offset % workerCount].append(file.relativePath)
+            shards[offset % workerCount].append("\(file.function.rawValue)\t\(file.relativePath)")
         }
 
         var processes: [(process: Process, listPath: String)] = []
@@ -172,7 +182,7 @@ enum RunCommand {
 
             let pipe = Pipe()
             process.standardOutput = pipe
-            let collector = OutputCollector(tally: tally, reporter: reporter)
+            let collector = OutputCollector(timezone: timezone, tally: tally, reporter: reporter)
             collector.attach(to: pipe)
 
             do {
