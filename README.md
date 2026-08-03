@@ -1,15 +1,117 @@
 # Trio algorithm validator
 
-This command line utility will run a set of inputs to the oref
-algorithm against the current Trio oref implementation and record the
-outputs. You can use these outputs to compare two versions of the
-algorithm to make sure that they match.
+Replays a corpus of recorded oref algorithm inputs through two versions
+of the Trio Swift oref implementation and tells you whether they agree.
 
-The workflow is: point it at a corpus, get an output tree, swap the
-`Trio/` checkout to a different revision, get a second output tree,
-then diff the two.
+Underneath is `oref-validator`, a Swift CLI that replays a corpus
+against one revision and writes an output tree. `compare-branches.py`
+drives it twice and diffs the results, which is what you usually want.
+
+## Compare two branches
+
+```sh
+./compare-branches.py dev perf/oref-swift --limit 3
+```
+
+```
+=== dev
+    bb2dc77f5 CI: Bump APP_DEV_VERSION to 0.8.4.40 [skip ci]
+
+=== perf/oref-swift
+    50d576c20 Fix build error
+
+========================================================================
+A  dev  {'branch': 'dev', 'commit': 'bb2dc77f5d3e...', 'dirty': False}
+B  perf-oref-swift  {'branch': 'perf/oref-swift', 'commit': '50d576c20b8e...', 'dirty': False}
+ignoring envelope keys ['durationSeconds'], output keys {'determineBasal': ['id']}
+------------------------------------------------------------------------
+records compared: 138   identical: 138   differing: 0
+
+EQUIVALENT: every compared record matches.
+output trees: ./output/dev  ./output/perf-oref-swift
+```
+
+For each revision in turn it checks out `Trio/`, runs `./build.sh`,
+replays the corpus into `output/<revision>/`, and then diffs the two
+trees. The original branch is restored when it finishes — including
+after a failed build or a Ctrl-C.
+
+`--limit` is *per (function, timezone)*, so `--limit 3` above covers
+every input type in every timezone in about a minute. Drop it for the
+real thing:
+
+```sh
+./compare-branches.py dev perf/oref-swift --jobs 10
+```
+
+That's 239,064 records per side, roughly 12 minutes and 1.5 GB of
+output each; `output/` is gitignored. `--resume` picks up an interrupted
+run.
+
+```
+compare-branches.py A B [options]
+  A, B                       branch, tag or commit; anything git rev-parse takes
+  --limit <n>                records per (function, timezone); omit for everything
+  --input <dir>              corpus root (default: ./fixed_bug_inputs)
+  --output <dir>             where output trees go (default: ./output)
+  --jobs <n>                 parallel workers per run
+  --function <name>          repeatable; restrict to one input type
+  --resume                   keep existing output trees and fill in the gaps
+  --examples <n>             mismatching records to print in full (default: 3)
+  --quiet
+```
+
+Exit codes: `0` equivalent, `1` mismatches or per-record failures, `2`
+setup error.
+
+### When they disagree
+
+You get a rollup of which keys differ and in how many records, then the
+first few records in full. For example:
+
+```
+records compared: 4182   identical: 4179   differing: 3
+
+mismatches by input type: {'determineBasalInput': 3}
+status pairs among mismatching records (A,B): {('ok', 'ok'): 3}
+
+differing keys (record count):
+        3  output.reason
+        2  output.rate
+
+first 3 example(s):
+
+  determineBasalInput/Europe/Berlin/06dafa03-....0.json
+    output.rate
+      A: 1.65
+      B: 1.7
+```
+
+Every mismatching record lands in
+`output/mismatches-<A>-vs-<B>.json` with both sides in full.
+
+### What it needs, and what it ignores
+
+`Trio/` has to be clean — the script switches branches there, and
+uncommitted work would either block the checkout halfway through or
+quietly end up in both sides of the comparison. It refuses to start
+otherwise.
+
+Both runs use `--strip-nondeterministic`, and the diff additionally
+ignores whatever keys the two `manifest.json` files declare
+nondeterministic (see [Keys that don't repeat between
+runs](#keys-that-dont-repeat-between-runs)). Nothing about which keys to
+skip is hardcoded in the script.
+
+Output trees are emptied at the start of each run unless you pass
+`--resume`. Otherwise records left over from a run with a different
+`--function`, `--limit`, or revision would still be sitting in the tree
+at compare time, and they would read as agreement.
 
 ## Build
+
+`compare-branches.py` runs this for you. Build by hand when you want to
+use the CLI directly.
 
 ```sh
 ./build.sh
@@ -25,9 +127,10 @@ fails with `module 'Trio' was not compiled for testing`.
 The binary lands at `.build/release/oref-validator`. There are no
 external dependencies, so the build works offline.
 
-## Quick start
+## Using `oref-validator` directly
 
-Run five records of each kind, just to see it work:
+One revision at a time, no diffing. Run five records of each kind, just
+to see it work:
 
 ```sh
 .build/release/oref-validator run --output /tmp/out --limit 5
@@ -76,7 +179,9 @@ aware that the algorithm only logs from five places, all of them in the
 `makeProfile` path and all on error conditions, so `--log` is silent for
 most records. That's expected.
 
-### Comparing two algorithm versions
+### Comparing two versions by hand
+
+This is what [`compare-branches.py`](#compare-two-branches) automates:
 
 ```sh
 git -C Trio checkout <revision-A>
@@ -91,7 +196,7 @@ relative path. Each tree's `manifest.json` records which Trio commit
 produced it and which keys to ignore when diffing — a comparison script
 shouldn't need to know anything not in that file.
 
-## Command line reference
+## `oref-validator` command line reference
 
 ```
 oref-validator run [options]
@@ -468,8 +573,9 @@ them. It's off by default because it discards real information.
 
 ## Development notes
 
-- Don't modify anything under `Trio/` — the whole point is that it stays
-  pristine so it can be swapped between algorithm revisions.
+- Don't modify anything under `Trio/`. Switching it between revisions is
+  the whole point, so it has to stay otherwise pristine — and
+  `compare-branches.py` won't run at all against a dirty tree.
 - `run-worker` is a real subcommand but is deliberately left out of
   `--help`; it's how `run` applies `TZ`, not something to invoke by
   hand.
